@@ -1,332 +1,242 @@
 ---
 name: wow-addon-sync
-description: Sets up and troubleshoots WoW Sync, a Windows tool that keeps World of Warcraft addons and addon settings identical between two machines through a shared cloud folder, including a Steam Deck or other Linux machine handled by hand in the same format. Use when someone wants to sync WoW addons, SavedVariables or UI settings across computers or to and from a Steam Deck, or reports addons, guide progress or settings not carrying over.
+description: Sets up and troubleshoots WoW Sync, which keeps World of Warcraft addons and addon settings (keybinds, Edit Mode layouts, macros, SavedVariables) identical between a Windows PC and a Steam Deck or other Linux machine through a private GitHub repo. Use when someone wants to sync WoW addons or settings across machines or to and from a Steam Deck, runs a WoW sync download or upload, or reports addons, guide progress or settings not carrying over.
 ---
 
 # WoW Sync
 
-WoW Sync is a small Windows tool (PowerShell with a window) that keeps World of
-Warcraft addons and their settings the same on two PCs. It works through any
-folder both PCs can see, normally OneDrive or Dropbox. A Steam Deck (or other
-Linux machine) can be one of the two; the tool doesn't run there, so follow
-**Steam Deck / Linux side** below for that machine.
+WoW Sync keeps World of Warcraft addons and their settings the same on two or
+more machines by storing them in a **private GitHub repo**. Git only sends
+what changed, so after the first upload each sync moves a few files.
 
-The tool is bundled with this skill in `scripts/`:
+Bundled in `scripts/`:
 
-- `WoWSync.ps1`: the tool itself
-- `Start WoW Sync.bat`: the file the user double-clicks to open it
+- `WoWSync.ps1` + `Start WoW Sync.bat`: the Windows tool (a window with
+  buttons). The user double-clicks the `.bat`.
+- `deck-sync.sh`: the same sync for a Steam Deck or other Linux machine,
+  run from a terminal: `status`, `download`, `upload`.
 
-## Giving someone the tool
-
-Zip both files from `scripts/` together into one folder named `WoWSync`
-(`WoWSync/WoWSync.ps1` and `WoWSync/Start WoW Sync.bat`), send the zip as a
-single download, and walk them through the setup below. Always deliver both
-files in one zip: the `.bat` only works next to the `.ps1`.
-
-Don't rewrite or regenerate the scripts from memory. Copy them from `scripts/`.
-If a change is needed, edit the copy and re-zip.
+Don't rewrite or regenerate the scripts from memory. Run or copy them from
+`scripts/`. If a change is needed, edit the file there.
 
 ## What it syncs, and what it leaves alone
 
-For the chosen game version folder (`_retail_`, `_classic_era_`,
-`_anniversary_`, etc.):
+For one game version folder (`_retail_`, `_classic_era_`, `_forever_`, etc.):
 
-- `Interface\AddOns`: the addons themselves
-- `WTF\Account`: all addon settings (SavedVariables), per-character settings,
-  macros and chat layout caches. That includes, in `WTF\Account\<account>\`
-  and each `<realm>\<character>\` folder: `bindings-cache.wtf` (keybinds),
-  `edit-mode-cache-account.txt` / `edit-mode-cache-character.txt` (Edit Mode
-  layouts and which one each character uses), `macros-cache.txt`,
-  `config-cache.wtf` (interface options), `chat-cache.txt` and
-  `click-bindings-cache.txt`. Only `*.bak` files are skipped.
+- `Interface\AddOns`: the addons themselves.
+- `WTF\Account`: everything account- and character-specific. In
+  `WTF\Account\<account>\` and each `<realm>\<character>\` folder that
+  includes `bindings-cache.wtf` (keybinds), `edit-mode-cache-account.txt` /
+  `edit-mode-cache-character.txt` (Edit Mode layouts and which one each
+  character uses), `macros-cache.txt`, `config-cache.wtf` (interface
+  options), `chat-cache.txt`, `click-bindings-cache.txt` and the
+  `SavedVariables` folders (addon settings).
 
-It deliberately does **not** sync `WTF\Config.wtf` (graphics, resolution,
-sound device), so a desktop and a laptop keep their own display settings.
-Keybindings, macros and Edit Mode layouts are also stored on Blizzard's servers
-by default, so those follow the account anyway.
+Left alone:
+
+- `WTF\Config.wtf` (graphics, resolution, sound device), so each machine
+  keeps its own display settings.
+- `*.bak` files.
+- Addon folders matching the **exclude list** (default:
+  `SpokenQuestsAudio*`, `SpokenReadablesAudio*`, `SpokenPlacesAudio*`, the
+  ~2.9 GB of voiceover audio packs). Excluded folders are never uploaded,
+  downloaded or deleted, so they're installed on each machine once by hand.
+  Anything big or static belongs here: GitHub refuses any file over 100 MB
+  and gets slow past ~1 GB per repo.
+
+Keybinds, macros and Edit Mode layouts are also saved to Blizzard's servers
+by default (`synchronizeBindings` etc. in `Config.wtf`), so they follow the
+account even without this tool. With server sync off, the synced files are
+what the game uses.
 
 ## How it works
 
-The shared folder gets one subfolder per game version, each holding a single
-`sync.zip` and a `last_push.txt` marker. Zipping matters: addons are tens of
-thousands of small files, and cloud clients choke on syncing them loose.
+The repo holds one folder per game version:
 
-- **Sync & Play**: downloads the latest copy if it's newer than this PC's,
-  waits while the user launches WoW from Battle.net and plays, then uploads
-  automatically when the game closes. This is the button to use every session.
-- **Download only / Upload only**: either half by hand, each with a
-  confirmation before overwriting.
-- Before every download it backs up this PC's `WTF\Account` to
-  `<version folder>\WTF_sync_backups\<timestamp>` and keeps the last 5.
-- Each upload records the zip's SHA-256 in `last_push.txt`. A download refuses
-  to run until the zip in the shared folder matches, which stops it from
-  installing a half-synced zip.
-- A shared copy uploaded from a different game version is refused.
-- Downloads **mirror**: addons on this PC that aren't in the shared copy are
-  removed. That's what keeps both PCs identical.
+```
+<version>/AddOns/...        the addons (minus excluded folders)
+<version>/Account/...       WTF\Account
+<version>/last_push.txt     line 1 "<machine> <yyyy-MM-dd HH:mm:ss>", line 2 "Flavor <version>"
+.gitattributes              "* -text" so files stay byte-identical across Windows and Linux
+```
 
-Settings (WoW folder, game version, shared folder, last-seen upload per
-version) are saved per PC in `%APPDATA%\WoWSync\config.json`. Replacing the
-script files doesn't reset them.
+- **Download**: fetch, make the local clone match GitHub exactly, back up
+  this machine's `WTF\Account` to `<version folder>\WTF_sync_backups\<timestamp>`
+  (newest 5 kept), then **mirror** the repo's AddOns and Account onto the
+  game: addons not in the repo are removed (excluded ones aside).
+- **Upload**: fetch, refuse (or ask) if GitHub has an upload this machine
+  never downloaded, mirror the game's AddOns and Account into the clone,
+  write `last_push.txt`, commit and push.
+- Each machine remembers the last `last_push.txt` line 1 it synced, per
+  version. That is how it knows whether GitHub is newer.
 
-## First-time setup (tell the user)
+## Windows PC
 
-1. Extract the zip somewhere permanent on **both** PCs, e.g. `Documents\WoWSync`.
-2. Double-click `Start WoW Sync.bat`.
-3. In the window, set:
-   - **WoW folder**: the folder containing `_retail_`, `_classic_era_`, etc.
-     (often `C:\Program Files (x86)\World of Warcraft`, but check)
-   - **Game version**: pick from the dropdown; it lists whatever version
-     folders exist, so new clients show up automatically
-   - **Shared folder**: a folder both PCs sync, e.g. `OneDrive\WoWSync`.
-     It must be the same cloud folder on both machines.
-4. On the PC whose addons and settings they want to keep, press
-   **Upload only**.
-5. Wait until the cloud client shows it's fully synced on the other PC, then
-   press **Sync & Play** (or **Download only**) there.
-6. From then on, open WoW Sync and press **Sync & Play** before every session,
-   on whichever PC they're using, and leave the window open until the game
-   closes.
+### Giving someone the tool
 
-## Rules that prevent problems
+Zip `WoWSync.ps1` and `Start WoW Sync.bat` together into one folder named
+`WoWSync` and send the zip. The `.bat` only works next to the `.ps1`.
+Windows may show "The publisher could not be verified" the first time; the
+user clicks **Run**.
 
-- **Always start through Sync & Play.** Playing without it means that
-  session never gets uploaded, and the next download on that PC overwrites it.
-  If they forget, press **Upload only** afterward.
-- **Fully exit WoW before switching PCs.** Addons write their settings to disk
-  only on logout, `/reload` or exit. A crash or force-quit loses the session's
-  addon data no matter what syncs.
-- **Let the cloud folder finish syncing before downloading.** The tool refuses
-  an incomplete zip, but the user still has to wait for it.
-- **Update addons on one PC only** (or not on both at once). The other PC
-  receives them on its next download.
-- **Different screen sizes:** UI addons like ElvUI, WeakAuras and Details
-  store layouts per character or profile, not per PC. A laptop may need its own
-  profile that the user switches to by hand.
+### Requirements
 
-## Troubleshooting
+Windows 10 or 11 with **Git for Windows** (git-scm.com). Git Credential
+Manager comes with it and handles the GitHub sign-in. Nothing else to
+install: the window uses the built-in Windows PowerShell 5.1, robocopy and
+Windows Forms.
 
-Work from the evidence on the user's machine where possible, not guesses. Useful files:
+### First-time setup (tell the user)
 
-- `%APPDATA%\WoWSync\config.json`: which WoW folder, version and shared folder
-  this PC uses, and the last upload it saw per version
-- `%APPDATA%\WoWSync\last_robocopy.log`: the last copy step's log
-- `%APPDATA%\WoWSync\last_error.log`: the last zip or unzip failure
-- `<shared folder>\<version>\last_push.txt`: line 1 is `<PC name> <time>` of
-  the last upload; then `Flavor` and `Zip <sha256> <bytes>`
+1. Create an empty **private** repo on GitHub, e.g. `wow-data`. No README.
+2. Extract the zip somewhere permanent, e.g. `Documents\WoWSync`
+   (not inside a OneDrive or Dropbox folder).
+3. Double-click `Start WoW Sync.bat`.
+4. In the window, set:
+   - **WoW folder**: the folder containing `_retail_`, `_forever_`, etc.
+     (often `C:\Program Files (x86)\World of Warcraft`)
+   - **Game version**: pick from the dropdown
+   - **GitHub repo**: the repo's HTTPS URL, e.g.
+     `https://github.com/<user>/wow-data.git`
+5. Exit WoW, then press **Upload only** on the PC whose setup they want to
+   keep. The first time, a GitHub sign-in window opens: sign in there. The
+   first upload sends everything and can take a while.
+6. From then on press **Sync & Play** before every session and leave the
+   window open until the game closes. It downloads if GitHub is newer,
+   waits for WoW to start and exit, then uploads.
 
-Common cases:
-
-- **"The zip doesn't match the last upload yet":** the cloud client is still
-  syncing. Wait, check its tray icon, and try again. If it never matches, the
-  uploading PC's cloud client is stuck; fix that and press **Upload only**
-  there again.
-- **"Made by an older version of WoW Sync":** the shared folder has the old
-  loose-file format. Press **Upload only** once on the PC that was played last.
-  That upload also deletes the old loose `AddOns`/`Account` folders.
-- **An addon (e.g. Questie) is missing or empty after a download:** check the
-  addon's folder in the shared copy's zip and on the uploading PC. Empty addon
-  folders usually mean a download ran on an incomplete copy. Reinstall the
-  addon on the good PC, then **Upload only** and download again.
-- **Guide progress (RestedXP, Zygor, etc.) resets:** these save per character
-  in `WTF\Account\<account>\<realm>\<character>\SavedVariables\`. Check that
-  the session was uploaded (`last_push.txt` names the right PC and time) and
-  that the game was exited cleanly.
-- **Lost settings after a download:** restore from
-  `<version folder>\WTF_sync_backups\<newest>` with WoW closed, then
-  **Upload only**. The tool backs up settings, not addons; addons come back by
-  reinstalling them or downloading again from a good copy.
-- **Characters' settings don't line up across versions:** settings are keyed by
-  account, realm and character name, so they only carry over between game
-  versions when those match.
-- **Window doesn't open:** run this in PowerShell from the WoWSync folder to
-  see the error:
-  `powershell -NoProfile -ExecutionPolicy Bypass -File .\WoWSync.ps1`
+Settings live in `%APPDATA%\WoWSync\config.json`: `WowRoot`, `Flavor`,
+`RepoUrl`, `LastSeen` (per version) and `ExcludeAddOns` (list of folder-name
+patterns; edit it with the window closed). The local clone is
+`%LOCALAPPDATA%\WoWSync\repo`.
 
 ## Steam Deck / Linux side
 
-`WoWSync.ps1` can't run on a Steam Deck or any Linux machine: it needs
-Windows PowerShell 5.1, Windows Forms and robocopy. Don't give the user the zip
-for the Deck. The Windows PC keeps using the tool unchanged. On the Deck,
-Claude does the two halves by hand in the terminal (Desktop Mode), writing the
-exact same `sync.zip` + `last_push.txt` format so the PC tool accepts the
-Deck's uploads and the Deck accepts the PC's.
+`WoWSync.ps1` doesn't run on Linux. Use `scripts/deck-sync.sh`, which writes
+the identical repo format. On a Steam Deck, work in Desktop Mode (Konsole).
+Nothing watches for the game to close, so the user asks for a **download**
+before playing and an **upload** after exiting WoW. Forgetting the upload
+means the PC's next download overwrites the Deck session.
 
-The Deck has no window waiting for the game to close, so the user asks for a
-**download** before playing on the Deck and an **upload** after exiting WoW
-there. Forgetting the upload means the PC's next download overwrites the Deck
-session, same as playing without Sync & Play on a PC.
-
-Everything below uses only `bash`, coreutils and `python3`, which SteamOS
-ships with; its system partition is read-only, so don't plan on installing
-packages. Check first: `command -v python3 sha256sum stat`. If any is
-missing, stop and tell the user.
+Needs `bash`, `git` and coreutils, which SteamOS ships with; its system
+partition is read-only, so don't plan on installing packages. Check with
+`command -v git pgrep` and stop and tell the user if either is missing.
 
 ### One-time setup on the Deck
 
-1. **Shared folder.** The Deck must see the same cloud folder as the PC (the
-   PC's path is in `%APPDATA%\WoWSync\config.json`, key `Share`). OneDrive has
-   no official Linux client, so if the PC uses OneDrive, a third-party client
-   has to be set up on the Deck first. Confirm with `ls` that
-   `<shared>/<version>/sync.zip` and `last_push.txt` are visible on the Deck
-   and match the PC's.
-2. **WoW folder.** WoW runs under Proton or Wine, so it sits inside a Wine
-   prefix. Find it (swap `_retail_` for the version in use; WoW Forever is
-   `_forever_`):
+1. **GitHub sign-in (the user does this, not Claude).** The repo is
+   private, so git needs a credential. Never ask for, read, type or store a
+   token or password yourself; have the user do these steps in Konsole:
+   1. On github.com: Settings → Developer settings → Personal access
+      tokens → Fine-grained tokens → Generate. Repository access: only the
+      WoW data repo. Permissions: Contents → Read and write.
+   2. In Konsole:
+
+      ```bash
+      git config --global credential.helper store
+      git clone https://github.com/<user>/<repo>.git ~/WoWSyncData
+      ```
+
+      Username: their GitHub username. Password: the token. Git saves it in
+      `~/.git-credentials` (plain text, only readable by their account),
+      so later pulls and pushes don't ask again.
+2. **Find the WoW folder.** WoW runs under Proton or Wine, so it sits inside
+   a Wine prefix. Search for the version folder:
 
    ```bash
-   find ~ /run/media -type d -name '_retail_' -path '*World of Warcraft*' 2>/dev/null
+   find ~ /run/media -type d -name '_forever_' -path '*World of Warcraft*' 2>/dev/null
    ```
 
-   The parent of the folder found is the WoW folder. If several turn up, ask
-   the user which install they launch.
-3. **Save the paths** so later sessions skip the search. Fill in the three
-   values:
+   Its parent is the WoW folder. If several turn up, ask which install the
+   user launches. If none turns up, WoW hasn't been installed and launched
+   once on the Deck yet.
+3. **Excluded addons.** Copy the excluded folders (the voiceover packs) into
+   the Deck's `Interface/AddOns` once, from the PC or from where they were
+   downloaded. The sync never touches them.
+4. **Write the config.** Fill in the WoW folder path; keep `EXCLUDE` the
+   same as `ExcludeAddOns` in the PC's `config.json`:
 
    ```bash
-   mkdir -p ~/.config/wowsync ~/.cache/wowsync
+   mkdir -p ~/.config/wowsync
    cat > ~/.config/wowsync/config <<'EOF'
    WOW="/full/path/to/World of Warcraft"
-   VER="_retail_"
-   SHARE="/full/path/to/shared/WoWSync"
+   VER="_forever_"
+   REPO="$HOME/WoWSyncData"
+   EXCLUDE=('SpokenQuestsAudio*' 'SpokenReadablesAudio*' 'SpokenPlacesAudio*')
    EOF
    ```
 
-Every download or upload starts with this, and stops if it doesn't print
-PATHS-OK (the steps below delete and replace folders, so never run them with
-empty paths):
+5. Run `status`, then `download` (below).
+
+### Every session
+
+The script is in this skill's folder, e.g.
+`~/.claude/skills/wow-addon-sync/scripts/deck-sync.sh`:
 
 ```bash
-source ~/.config/wowsync/config
-G="$WOW/$VER"; S="$SHARE/$VER"; T=~/.cache/wowsync
-[ -n "$WOW" ] && [ -n "$VER" ] && [ -n "$SHARE" ] && [ -d "$G" ] && echo PATHS-OK
+bash ~/.claude/skills/wow-addon-sync/scripts/deck-sync.sh status
+bash ~/.claude/skills/wow-addon-sync/scripts/deck-sync.sh download   # before playing
+bash ~/.claude/skills/wow-addon-sync/scripts/deck-sync.sh upload     # after exiting WoW
 ```
 
-`T` is used instead of `/tmp`, which is RAM on SteamOS.
+- `download` says "Already up to date" when nothing changed; `--force`
+  downloads anyway.
+- `upload` stops with exit code 3 if GitHub has an upload this machine never
+  downloaded. Tell the user it would replace that newer session, and run
+  `upload --force` only if they say so.
+- Both refuse to run while WoW (`Wow*.exe` under Proton) is running.
 
-### Download to the Deck (before playing)
+## Rules that prevent problems
 
-1. **WoW must be closed:**
-   `pgrep -fi 'World of Warcraft/_' >/dev/null && echo RUNNING`. If it prints
-   RUNNING, stop and tell the user to exit the game.
-2. **Read the manifest.** Windows writes `last_push.txt` with CRLF, so strip
-   `\r`:
+- **Always sync around play.** On Windows, start through Sync & Play. On the
+  Deck, download before and upload after. A session that isn't uploaded is
+  overwritten by the next download on that machine. If they forget, upload
+  afterward.
+- **Fully exit WoW before switching machines.** Addons write their settings
+  only on logout, `/reload` or exit. A crash or force-quit loses that
+  session's addon data no matter what syncs.
+- **Update addons on one machine** (or not on both at once). The other gets
+  them on its next download.
+- **Different screen sizes:** the Deck's 1280×800 screen may need its own
+  Edit Mode layout or addon profile. Which layout is active is also saved
+  server-side, so switching layouts on one machine affects the others.
 
-   ```bash
-   mapfile -t M < <(tr -d '\r' < "$S/last_push.txt")
-   STAMP="${M[0]}"; FLAVOR=$(printf '%s\n' "${M[@]}" | sed -n 's/^Flavor //p')
-   ZIPLINE=$(printf '%s\n' "${M[@]}" | sed -n 's/^Zip //p')
-   ```
+## Troubleshooting
 
-   - If the file is missing: nothing uploaded yet; stop.
-   - If `ZIPLINE` is empty: old loose-file format; the PC must press
-     **Upload only** once. Stop.
-   - If `FLAVOR` is set and differs from `$VER`: wrong game version. Stop.
-   - If `$STAMP` equals the contents of `~/.config/wowsync/last_seen_$VER`:
-     the Deck is already up to date. Stop, no download needed.
-3. **Check the zip finished syncing.** The manifest's hash is uppercase hex;
-   compare case-insensitively:
+Work from the evidence on the user's machine, not guesses:
 
-   ```bash
-   H=$(sha256sum "$S/sync.zip" | cut -d' ' -f1); B=$(stat -c %s "$S/sync.zip")
-   [ "${ZIPLINE,,}" = "${H,,} $B" ] && echo MATCH || echo NOMATCH
-   ```
+- Windows: `%APPDATA%\WoWSync\config.json`, `%APPDATA%\WoWSync\last_git.log`
+  (every git command and its output from the last sync),
+  `%APPDATA%\WoWSync\last_robocopy.log`.
+- Either machine: `git -C <clone> log --oneline -5` shows recent uploads;
+  `<version>/last_push.txt` names the machine and time of the last one.
 
-   NOMATCH means the cloud client is still syncing. Change nothing; tell the
-   user to wait and retry.
-4. **Unzip to a scratch folder and check it:**
+Common cases:
 
-   ```bash
-   rm -rf "$T/extract" && python3 -m zipfile -e "$S/sync.zip" "$T/extract"
-   [ -d "$T/extract/AddOns" ] && [ -d "$T/extract/Account" ] && echo OK
-   ```
-
-   No OK: stop, change nothing.
-5. **Back up this machine's settings** and keep the newest 5:
-
-   ```bash
-   if [ -d "$G/WTF/Account" ]; then
-     mkdir -p "$G/WTF_sync_backups"
-     cp -a "$G/WTF/Account" "$G/WTF_sync_backups/$(date +%Y%m%d-%H%M%S)"
-     ls -1d "$G/WTF_sync_backups"/*/ | sort -r | tail -n +6 | xargs -r -d '\n' rm -rf
-   fi
-   ```
-
-6. **Mirror in** (replace, don't merge, so both machines end up identical):
-
-   ```bash
-   mkdir -p "$G/Interface" "$G/WTF"
-   rm -rf "$G/Interface/AddOns" && cp -a "$T/extract/AddOns" "$G/Interface/AddOns"
-   rm -rf "$G/WTF/Account"      && cp -a "$T/extract/Account" "$G/WTF/Account"
-   rm -rf "$T/extract"
-   printf '%s\n' "$STAMP" > ~/.config/wowsync/last_seen_$VER
-   ```
-
-   `WTF/Config.wtf` is left alone, as on Windows, so the Deck keeps its own
-   graphics settings.
-
-### Upload from the Deck (after exiting WoW)
-
-1. **WoW must be closed** (same `pgrep` check as above).
-2. **Check for a newer shared copy.** If line 1 of `$S/last_push.txt` (CRLF
-   stripped) differs from `~/.config/wowsync/last_seen_$VER`, the PC uploaded
-   since the Deck last downloaded. Tell the user that uploading will overwrite
-   the PC's newer session, and upload only if they confirm.
-3. **Zip** with the entry names the PC tool expects (`AddOns/...` and
-   `Account/...`, forward slashes, `.bak` files skipped):
-
-   ```bash
-   python3 - "$G" "$T/upload.zip" <<'EOF'
-   import os, sys, zipfile
-   game, out = sys.argv[1], sys.argv[2]
-   pairs = (('AddOns', os.path.join(game, 'Interface', 'AddOns')),
-            ('Account', os.path.join(game, 'WTF', 'Account')))
-   for _, base in pairs:
-       if not os.path.isdir(base):
-           sys.exit('Missing ' + base + ' - log in to the game once first.')
-   with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as z:
-       for prefix, base in pairs:
-           for root, dirs, files in os.walk(base):
-               rel = os.path.relpath(root, base)
-               arc = prefix if rel == '.' else prefix + '/' + rel.replace(os.sep, '/')
-               if rel != '.' and not dirs and not files:
-                   z.writestr(arc + '/', '')
-               for f in files:
-                   if not f.endswith('.bak'):
-                       z.write(os.path.join(root, f), arc + '/' + f)
-   EOF
-   ```
-
-4. **Hash, move into the shared folder, then write the manifest** in the PC
-   tool's format (line 1 `<machine> <yyyy-MM-dd HH:mm:ss>`, then
-   `Flavor <version>`, then `Zip <SHA256 uppercase> <bytes>`):
-
-   ```bash
-   H=$(sha256sum "$T/upload.zip" | cut -d' ' -f1 | tr a-f A-F)
-   B=$(stat -c %s "$T/upload.zip")
-   mkdir -p "$S" && mv -f "$T/upload.zip" "$S/sync.zip"
-   STAMP="$(uname -n) $(date '+%Y-%m-%d %H:%M:%S')"
-   printf '%s\r\n%s\r\n%s\r\n' "$STAMP" "Flavor $VER" "Zip $H $B" > "$S/last_push.txt"
-   printf '%s\n' "$STAMP" > ~/.config/wowsync/last_seen_$VER
-   ```
-
-   Tell the user to let the cloud client finish uploading before they press
-   **Sync & Play** on the PC. The PC sees the new stamp and downloads.
-
-### Steam Deck troubleshooting
-
-- **PC says "zip doesn't match" after a Deck upload:** the Deck's cloud
-  client hasn't finished, or the client isn't running in Desktop Mode. Check
-  the client on the Deck.
-- **Addons missing in game on the Deck after a download:** confirm the
-  download went into the prefix WoW actually launches from (the `find` in
-  setup can turn up a stale second prefix).
-- **Restoring settings:** same as Windows, from
-  `$G/WTF_sync_backups/<newest>` with WoW closed, then upload.
-
-## Requirements
-
-The tool itself: Windows 10 or 11 (uses the built-in Windows PowerShell 5.1,
-robocopy and Windows Forms; nothing to install). Not for macOS. A Steam Deck
-or other Linux machine joins by hand through the Steam Deck section above
-(`python3` and coreutils; nothing to install).
+- **Git sign-in fails on Windows** (`Authentication failed`, exit code 128 in
+  `last_git.log`): have the user open a terminal and run
+  `git clone <repo URL> %TEMP%\wowsync-test` once; Git Credential Manager
+  signs in and remembers it. Then delete that test folder and retry.
+- **"Git for Windows is not installed":** install it from git-scm.com and
+  reopen the window.
+- **Push rejected as too large / a file over 100 MB:** the window or script
+  names the file. Add that addon's folder to the exclude list on every
+  machine, and install it by hand instead.
+- **Deck: `Authentication failed` or a password prompt:** the saved token is
+  missing or expired. The user makes a new fine-grained token and runs any
+  `git -C ~/WoWSyncData fetch` in Konsole to enter it.
+- **An addon missing or empty after a download:** check it's in the repo
+  (`git -C <clone> ls-files <version>/AddOns/<name> | head`) and not matched
+  by the exclude list. Reinstall it on the good machine, upload, then
+  download.
+- **Guide progress (RestedXP, Zygor, Questie) resets:** these save per
+  character in `WTF/Account/<account>/<realm>/<character>/SavedVariables/`.
+  Check the session was uploaded (`last_push.txt` names the right machine and
+  time) and that the game was exited cleanly.
+- **Lost settings after a download:** restore from
+  `<version folder>/WTF_sync_backups/<newest>` with WoW closed, then upload.
+  Older versions are also in git history:
+  `git -C <clone> log -- <version>/Account/<path>`.
+- **Window doesn't open:** run this in PowerShell from the WoWSync folder to
+  see the error:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\WoWSync.ps1`

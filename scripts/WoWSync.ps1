@@ -1,9 +1,14 @@
-# WoW Sync - graphical addon + settings sync between two PCs via a shared folder.
+# WoW Sync - graphical addon + settings sync between PCs through a GitHub repo.
 # Start it with "Start WoW Sync.bat" (kept in the same folder as this file).
 # Settings are saved per PC in %APPDATA%\WoWSync\config.json.
-# Each game version gets its own subfolder in the shared folder
-# (e.g. WoWSync\_classic_era_) holding one sync.zip, so OneDrive syncs a
-# single file and syncing one version never touches another.
+# The GitHub repo is cloned to %LOCALAPPDATA%\WoWSync\repo. Each game version
+# gets its own folder in the repo (e.g. _forever_\AddOns, _forever_\Account and
+# _forever_\last_push.txt). Git only sends what changed, so after the first
+# upload a sync moves just the files that were edited.
+# Addon folders matching ExcludeAddOns (config.json) are never uploaded,
+# downloaded or deleted, so big content such as voiceover packs stays put.
+# Needs Git for Windows (git.exe). GitHub sign-in is handled by Git Credential
+# Manager, which comes with Git for Windows.
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -11,27 +16,51 @@ Add-Type -AssemblyName System.Drawing
 
 $script:CfgDir      = Join-Path $env:APPDATA 'WoWSync'
 $script:CfgFile     = Join-Path $script:CfgDir 'config.json'
+$script:RepoDir     = Join-Path $env:LOCALAPPDATA 'WoWSync\repo'
+$script:GitLog      = Join-Path $script:CfgDir 'last_git.log'
+$script:TempDir     = Join-Path $env:TEMP 'WoWSync'
 $script:KeepBackups = 5
+$script:MaxFileMB   = 95         # GitHub refuses any file over 100 MB
 $script:State       = 'Idle'     # Idle | WaitStart | WaitExit | Flush
 $script:Busy        = $false
-$script:TempDir     = Join-Path $env:TEMP 'WoWSync'
-if (-not (Test-Path $script:TempDir)) { New-Item -ItemType Directory -Path $script:TempDir | Out-Null }
+$script:RepoReady   = $false
+foreach ($d in @($script:CfgDir, $script:TempDir)) {
+    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
+}
+
+function Find-Git {
+    $cmd = Get-Command git.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Path }
+    foreach ($guess in @("$env:ProgramFiles\Git\cmd\git.exe", "${env:ProgramFiles(x86)}\Git\cmd\git.exe", "$env:LOCALAPPDATA\Programs\Git\cmd\git.exe")) {
+        if (Test-Path $guess) { return $guess }
+    }
+    return ''
+}
+$script:Git = Find-Git
 
 # ---------------------------------------------------------------- config ----
 function Load-Config {
-    $cfg = @{ WowRoot = ''; Flavor = ''; Share = ''; LastSeen = @{} }
+    $cfg = @{
+        WowRoot       = ''
+        Flavor        = ''
+        RepoUrl       = ''
+        LastSeen      = @{}
+        ExcludeAddOns = @('SpokenQuestsAudio*', 'SpokenReadablesAudio*', 'SpokenPlacesAudio*')
+    }
     foreach ($guess in @('C:\Program Files (x86)\World of Warcraft', 'C:\Program Files\World of Warcraft')) {
         if (Test-Path $guess) { $cfg.WowRoot = $guess; break }
     }
-    if ($env:OneDrive) { $cfg.Share = Join-Path $env:OneDrive 'WoWSync' }
     if (Test-Path $script:CfgFile) {
         try {
             $saved = Get-Content -Raw $script:CfgFile | ConvertFrom-Json
-            foreach ($k in @('WowRoot', 'Flavor', 'Share')) {
+            foreach ($k in @('WowRoot', 'Flavor', 'RepoUrl')) {
                 if ($saved.$k) { $cfg[$k] = [string]$saved.$k }
             }
             if ($saved.LastSeen) {
                 foreach ($prop in $saved.LastSeen.PSObject.Properties) { $cfg.LastSeen[$prop.Name] = [string]$prop.Value }
+            }
+            if ($null -ne $saved.ExcludeAddOns) {
+                $cfg.ExcludeAddOns = @($saved.ExcludeAddOns | ForEach-Object { [string]$_ } | Where-Object { $_ })
             }
         } catch { }
     }
@@ -41,8 +70,7 @@ function Load-Config {
 function Save-Config {
     $script:Cfg.WowRoot = $txtRoot.Text.Trim().TrimEnd('\')
     $script:Cfg.Flavor  = $cmbFlavor.Text.Trim()
-    $script:Cfg.Share   = $txtShare.Text.Trim().TrimEnd('\')
-    if (-not (Test-Path $script:CfgDir)) { New-Item -ItemType Directory -Path $script:CfgDir | Out-Null }
+    $script:Cfg.RepoUrl = $txtRepo.Text.Trim()
     $script:Cfg | ConvertTo-Json | Set-Content -Path $script:CfgFile -Encoding ASCII
 }
 
@@ -54,26 +82,31 @@ function Log([string]$msg) {
 function Get-Paths {
     # Returns a hashtable of paths, or $null (after telling the user what is wrong).
     Save-Config
-    $root = $script:Cfg.WowRoot; $flavor = $script:Cfg.Flavor; $share = $script:Cfg.Share
+    $root = $script:Cfg.WowRoot; $flavor = $script:Cfg.Flavor; $url = $script:Cfg.RepoUrl
     $problem = $null
-    if (-not $root -or -not (Test-Path $root)) { $problem = 'The WoW folder does not exist. Use Browse to pick it.' }
+    if (-not $script:Git)                       { $problem = 'Git for Windows is not installed (git.exe was not found). Install it from https://git-scm.com, then reopen WoW Sync.' }
+    elseif (-not $root -or -not (Test-Path $root)) { $problem = 'The WoW folder does not exist. Use Browse to pick it.' }
     elseif (-not $flavor)                       { $problem = 'Pick the game version.' }
     elseif (-not (Test-Path (Join-Path $root $flavor))) { $problem = "The version folder '$flavor' was not found in the WoW folder." }
-    elseif (-not $share)                        { $problem = 'Pick a shared folder.' }
+    elseif (-not $url)                          { $problem = 'Enter the GitHub repo URL, e.g. https://github.com/you/wow-data.git' }
     if ($problem) {
         [System.Windows.Forms.MessageBox]::Show($problem, 'WoW Sync', 'OK', 'Warning') | Out-Null
         return $null
     }
     $game = Join-Path $root $flavor
+    $repoFlavor = Join-Path $script:RepoDir $flavor
     return @{
-        Game    = $game
-        AddOns  = Join-Path $game 'Interface\AddOns'
-        Account = Join-Path $game 'WTF\Account'
-        Backups = Join-Path $game 'WTF_sync_backups'
-        Flavor  = $flavor
-        Share   = Join-Path $share $flavor
-        Stamp   = Join-Path (Join-Path $share $flavor) 'last_push.txt'
-        Zip     = Join-Path (Join-Path $share $flavor) 'sync.zip'
+        Game        = $game
+        AddOns      = Join-Path $game 'Interface\AddOns'
+        Account     = Join-Path $game 'WTF\Account'
+        Backups     = Join-Path $game 'WTF_sync_backups'
+        Flavor      = $flavor
+        Url         = $url
+        Repo        = $script:RepoDir
+        RepoFlavor  = $repoFlavor
+        RepoAddOns  = Join-Path $repoFlavor 'AddOns'
+        RepoAccount = Join-Path $repoFlavor 'Account'
+        Stamp       = Join-Path $repoFlavor 'last_push.txt'
     }
 }
 
@@ -86,12 +119,10 @@ function Test-GameRunning([string]$gameDir) {
     return [bool]$hit
 }
 
-function Get-ShareStamp($p) {
-    if (Test-Path $p.Stamp) {
-        $line = Get-Content -Path $p.Stamp -TotalCount 1 -ErrorAction SilentlyContinue
-        if ($line) { return ([string]$line).Trim() }
-    }
-    return ''
+function Get-ExcludeSwitch {
+    # robocopy /XD list: .git folders plus the configured addon patterns.
+    $pats = @('.git') + @($script:Cfg.ExcludeAddOns | Where-Object { $_ })
+    return ' /XD ' + (($pats | ForEach-Object { '"' + $_ + '"' }) -join ' ')
 }
 
 function Run-Robo([string]$src, [string]$dst, [string]$extra) {
@@ -132,19 +163,12 @@ function Get-LastSeen([string]$flavor) {
 }
 
 function Refresh-Status {
-    $share  = $txtShare.Text.Trim().TrimEnd('\')
+    $url    = $txtRepo.Text.Trim()
     $flavor = $cmbFlavor.Text.Trim()
-    if (-not $share -or -not $flavor) { $lblShare.Text = 'Shared copy:  pick a game version and shared folder'; return }
-    $stamp = ''
-    $f = Join-Path (Join-Path $share $flavor) 'last_push.txt'
-    if (Test-Path $f) { $stamp = ([string](Get-Content -Path $f -TotalCount 1 -ErrorAction SilentlyContinue)).Trim() }
-    if (-not $stamp) {
-        $lblShare.Text = "Shared copy of ${flavor}:  nothing uploaded yet"
-    } elseif ($stamp -eq (Get-LastSeen $flavor)) {
-        $lblShare.Text = "Shared copy of ${flavor}:  $stamp   (this PC is up to date)"
-    } else {
-        $lblShare.Text = "Shared copy of ${flavor}:  $stamp   (newer than this PC)"
-    }
+    if (-not $url -or -not $flavor) { $lblShare.Text = 'GitHub copy:  pick a game version and enter the repo URL'; return }
+    $seen = Get-LastSeen $flavor
+    if (-not $seen) { $seen = 'never' }
+    $lblShare.Text = "Last sync on this PC for ${flavor}:  $seen"
 }
 
 function Fill-Flavors {
@@ -160,160 +184,132 @@ function Fill-Flavors {
     elseif ($cmbFlavor.Items.Count -eq 1) { $cmbFlavor.SelectedIndex = 0 }
 }
 
-# ---------------------------------------------------------- zip helpers ----
-# The shared folder holds ONE zip per game version instead of thousands of
-# loose files, so OneDrive only has to sync a single file.
-# Heavy work (zip, unzip, hash) runs in a child PowerShell so the window
-# stays responsive.
+# ------------------------------------------------------------ git helpers ----
+# git runs through cmd.exe so its output lands in last_git.log, and the window
+# stays responsive while it works.
 
-function Quote-PS([string]$s) { return "'" + $s.Replace("'", "''") + "'" }
-
-function Run-Child([string]$code, [string]$what) {
-    $errFile = Join-Path $script:CfgDir 'last_error.log'
-    if (Test-Path $errFile) { Remove-Item $errFile -Force -ErrorAction SilentlyContinue }
-    $wrapped = @"
-`$ErrorActionPreference = 'Stop'
-try {
-$code
-    exit 0
-} catch {
-    `$_ | Out-String | Set-Content -Path $(Quote-PS $errFile)
-    exit 1
+function Quote-Arg([string]$s) {
+    if ($s -eq '' -or $s -match '[\s"]') { return '"' + $s.Replace('"', '\"') + '"' }
+    return $s
 }
-"@
-    $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($wrapped))
+
+function Run-Git([string[]]$gitArgs, [string]$outFile = '') {
+    # Returns git's exit code. stderr (and stdout, unless outFile is given)
+    # is appended to last_git.log.
+    $argText = ($gitArgs | ForEach-Object { Quote-Arg $_ }) -join ' '
+    Add-Content -Path $script:GitLog -Value ('> git ' + $argText)
+    if ($outFile) { $redirect = '> "{0}" 2>> "{1}"' -f $outFile, $script:GitLog }
+    else          { $redirect = '>> "{0}" 2>&1' -f $script:GitLog }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName        = 'powershell.exe'
-    $psi.Arguments       = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
+    $psi.FileName        = $env:ComSpec
+    $psi.Arguments       = '/d /s /c ""{0}" {1} {2}"' -f $script:Git, $argText, $redirect
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow  = $true
+    $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
     $proc = [System.Diagnostics.Process]::Start($psi)
     while (-not $proc.HasExited) {
         [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 100
     }
-    $exit = $proc.ExitCode
+    $code = $proc.ExitCode
     $proc.Dispose()
-    if ($exit -ne 0) {
-        Log "$what FAILED. Details: $errFile"
+    return $code
+}
+
+function Git-Ok([string]$what, [string[]]$gitArgs) {
+    $code = Run-Git $gitArgs
+    if ($code -ne 0) {
+        Log "$what FAILED (git exit code $code). Details: $script:GitLog"
         return $false
     }
     return $true
 }
 
-function Get-ZipHash([string]$zip) {
-    # Returns "<sha256> <bytes>", or '' on failure.
-    $out = Join-Path $script:TempDir 'hash.txt'
-    $code = @"
-    `$f = Get-Item -LiteralPath $(Quote-PS $zip)
-    `$h = (Get-FileHash -LiteralPath `$f.FullName -Algorithm SHA256).Hash
-    Set-Content -Path $(Quote-PS $out) -Value ("`$h " + `$f.Length) -Encoding ASCII
-"@
-    if (-not (Run-Child $code 'Checking the zip')) { return '' }
-    return ([string](Get-Content -Path $out -TotalCount 1)).Trim()
+function Git-Out([string[]]$gitArgs) {
+    # Returns git's output as text, or $null if git failed.
+    $out = Join-Path $script:TempDir 'git_out.txt'
+    if (Test-Path $out) { Remove-Item $out -Force }
+    if ((Run-Git $gitArgs $out) -ne 0) { return $null }
+    if (-not (Test-Path $out)) { return '' }
+    return [string](Get-Content -Raw -Path $out)
 }
 
-function New-SyncZip([string]$addOns, [string]$account, [string]$zip) {
-    $code = @"
-    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-    if (Test-Path -LiteralPath $(Quote-PS $zip)) { Remove-Item -LiteralPath $(Quote-PS $zip) -Force }
-    `$z = [System.IO.Compression.ZipFile]::Open($(Quote-PS $zip), 'Create')
-    try {
-        foreach (`$pair in @(@('AddOns', $(Quote-PS $addOns)), @('Account', $(Quote-PS $account)))) {
-            `$prefix = `$pair[0]; `$base = (Resolve-Path -LiteralPath `$pair[1]).Path.TrimEnd('\')
-            foreach (`$item in Get-ChildItem -LiteralPath `$base -Recurse -Force) {
-                `$rel = `$item.FullName.Substring(`$base.Length + 1).Replace('\', '/')
-                if (`$item.PSIsContainer) {
-                    if (-not (Get-ChildItem -LiteralPath `$item.FullName -Force | Select-Object -First 1)) {
-                        [void]`$z.CreateEntry("`$prefix/`$rel/")
-                    }
-                } elseif (`$item.Extension -ne '.bak') {
-                    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(`$z, `$item.FullName, "`$prefix/`$rel", 'Fastest')
-                }
-            }
+function Normalize-Url([string]$u) {
+    return (($u.Trim().TrimEnd('/')) -replace '\.git$', '')
+}
+
+function Ensure-Repo($p) {
+    # Clones the GitHub repo on first use and checks the clone points at it.
+    $r = $p.Repo
+    if (-not (Test-Path (Join-Path $r '.git'))) {
+        if ((Test-Path $r) -and (Get-ChildItem -LiteralPath $r -Force | Select-Object -First 1)) {
+            Log "The folder $r is not empty and is not a git repo. Move it away and try again."
+            return $false
         }
-    } finally { `$z.Dispose() }
-"@
-    return (Run-Child $code 'Zipping')
-}
-
-function Expand-SyncZip([string]$zip, [string]$dest) {
-    $code = @"
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    if (Test-Path -LiteralPath $(Quote-PS $dest)) { Remove-Item -LiteralPath $(Quote-PS $dest) -Recurse -Force }
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($(Quote-PS $zip), $(Quote-PS $dest))
-"@
-    return (Run-Child $code 'Unzipping')
-}
-
-function Get-ShareManifest($p) {
-    # last_push.txt: line 1 = "<PC> <time>", then "Flavor <name>" and "Zip <sha256> <bytes>".
-    $m = @{}
-    if (Test-Path $p.Stamp) {
-        foreach ($line in (Get-Content -Path $p.Stamp -ErrorAction SilentlyContinue | Select-Object -Skip 1)) {
-            $parts = ([string]$line).Trim() -split ' ', 2
-            if ($parts.Count -eq 2) { $m[$parts[0]] = $parts[1] }
-        }
+        if (-not (Test-Path $r)) { New-Item -ItemType Directory -Path $r -Force | Out-Null }
+        Log 'Connecting to GitHub for the first time. If a GitHub sign-in window opens, sign in there.'
+        if (-not (Git-Ok 'Cloning the repo' @('clone', $p.Url, $r))) { return $false }
+        $script:RepoReady = $false
     }
-    return $m
+    $origin = Git-Out @('-C', $r, 'remote', 'get-url', 'origin')
+    if ($null -eq $origin -or (Normalize-Url $origin) -ne (Normalize-Url $p.Url)) {
+        Log "The local repo ($r) belongs to a different GitHub repo: $origin"
+        Log "Close WoW Sync, delete that folder, and try again to switch to $($p.Url)."
+        return $false
+    }
+    if (-not $script:RepoReady) {
+        $settings = @(
+            @('core.autocrlf', 'false'), @('core.longpaths', 'true'), @('core.quotepath', 'false'),
+            @('http.postBuffer', '524288000'),
+            @('user.name', $env:COMPUTERNAME), @('user.email', ('wowsync@' + $env:COMPUTERNAME.ToLower() + '.local'))
+        )
+        foreach ($kv in $settings) {
+            if (-not (Git-Ok 'Setting up the local repo' @('-C', $r, 'config', $kv[0], $kv[1]))) { return $false }
+        }
+        $script:RepoReady = $true
+    }
+    return $true
 }
 
-function Remove-LegacyShareFiles($p) {
-    # Older versions of WoW Sync stored loose AddOns/Account folders in the shared
-    # folder. They are no longer used and slow OneDrive down, so clear them out.
-    $root = Split-Path $p.Share -Parent
-    foreach ($dir in @($p.Share, $root)) {
-        foreach ($name in @('AddOns', 'Account')) {
-            $old = Join-Path $dir $name
-            if (Test-Path -LiteralPath $old) {
-                Log "Removing old loose $name folder from the shared folder..."
-                Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue
-            }
-        }
+function Fetch-Remote($p) {
+    # Fetches from GitHub. Returns @{ Ok; HasRemote; Stamp } where Stamp is line 1
+    # of the version's last_push.txt on GitHub, or '' if nothing is there yet.
+    $r = @{ Ok = $false; HasRemote = $false; Stamp = '' }
+    if (-not (Ensure-Repo $p)) { return $r }
+    Log 'Checking GitHub...'
+    if (-not (Git-Ok 'Checking GitHub' @('-C', $p.Repo, 'fetch', '--prune', 'origin'))) { return $r }
+    $r.Ok = $true
+    if ((Run-Git @('-C', $p.Repo, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main')) -ne 0) { return $r }
+    $r.HasRemote = $true
+    $text = Git-Out @('-C', $p.Repo, 'show', ('origin/main:' + $p.Flavor + '/last_push.txt'))
+    if ($text) { $r.Stamp = (($text -split "`r?`n")[0]).Trim() }
+    return $r
+}
+
+function Checkout-Remote($p, [bool]$hasRemote) {
+    # Makes the local clone match GitHub exactly.
+    if ($hasRemote) {
+        if (-not (Git-Ok 'Updating the local repo' @('-C', $p.Repo, 'checkout', '-f', '-B', 'main', 'origin/main'))) { return $false }
+    } else {
+        if (-not (Git-Ok 'Preparing the local repo' @('-C', $p.Repo, 'symbolic-ref', 'HEAD', 'refs/heads/main'))) { return $false }
     }
-    $oldStamp = Join-Path $root 'last_push.txt'
-    if (Test-Path -LiteralPath $oldStamp) { Remove-Item -LiteralPath $oldStamp -Force -ErrorAction SilentlyContinue }
+    return (Git-Ok 'Cleaning the local repo' @('-C', $p.Repo, 'clean', '-fdxq'))
+}
+
+function Clear-GitLog {
+    Set-Content -Path $script:GitLog -Value ('WoW Sync git log ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding ASCII
 }
 
 # ------------------------------------------------------------ sync steps ----
-function Do-Pull($p) {
-    $stamp = Get-ShareStamp $p
-    if (-not $stamp) {
+function Do-Pull($p, $remote) {
+    if (-not $remote.Stamp) {
         Log "Nothing has been uploaded for $($p.Flavor) yet. Use Upload only on your main PC first."
         return $false
     }
-    $manifest = Get-ShareManifest $p
-    if (-not $manifest['Zip']) {
-        Log 'The shared copy was made by an older version of WoW Sync.'
-        Log 'Press Upload only once on the PC that was played last (with this version), then try again here.'
-        return $false
-    }
-    if ($manifest['Flavor'] -and ($manifest['Flavor'] -ne $p.Flavor)) {
-        Log "The shared copy is from game version $($manifest['Flavor']), but this PC is set to $($p.Flavor)."
-        Log 'Nothing was changed.'
-        return $false
-    }
-    if (-not (Test-Path -LiteralPath $p.Zip)) {
-        Log 'The zip has not arrived in the shared folder yet. Wait for OneDrive to finish and try again.'
-        return $false
-    }
-
-    Log 'Checking that the zip finished syncing...'
-    $hash = Get-ZipHash $p.Zip
-    if (-not $hash) { return $false }
-    if ($hash -ne $manifest['Zip']) {
-        Log "The zip doesn't match the last upload yet; OneDrive is probably still syncing it."
-        Log 'Nothing was changed. Wait for OneDrive to finish (check its icon) and try again.'
-        return $false
-    }
-
-    Log 'Unzipping...'
-    $extract = Join-Path $script:TempDir "$($p.Flavor)-extract"
-    if (-not (Expand-SyncZip $p.Zip $extract)) { return $false }
-    $srcAddOns  = Join-Path $extract 'AddOns'
-    $srcAccount = Join-Path $extract 'Account'
-    if (-not (Test-Path $srcAddOns) -or -not (Test-Path $srcAccount)) {
-        Log 'The zip is missing its AddOns or Account folder. Nothing was changed.'
+    Log 'Downloading from GitHub...'
+    if (-not (Checkout-Remote $p $true)) { return $false }
+    if (-not (Test-Path $p.RepoAddOns) -or -not (Test-Path $p.RepoAccount)) {
+        Log 'GitHub has no AddOns or Account folder for this version. Nothing was changed.'
         return $false
     }
 
@@ -327,44 +323,54 @@ function Do-Pull($p) {
     }
 
     Log 'Installing addons...'
-    if (-not (Run-Robo $srcAddOns $p.AddOns '/MIR /XF *.bak')) { return $false }
+    if (-not (Run-Robo $p.RepoAddOns $p.AddOns ('/MIR /XF *.bak' + (Get-ExcludeSwitch)))) { return $false }
     Log 'Installing settings...'
-    if (-not (Run-Robo $srcAccount $p.Account '/MIR /XF *.bak')) { return $false }
-    Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Run-Robo $p.RepoAccount $p.Account '/MIR /XF *.bak')) { return $false }
 
-    $script:Cfg.LastSeen[$p.Flavor] = $stamp
+    $script:Cfg.LastSeen[$p.Flavor] = $remote.Stamp
     Save-Config
     Log 'Download complete.'
     return $true
 }
 
-function Do-Push($p) {
+function Do-Push($p, $remote) {
     if (-not (Test-Path $p.AddOns) -or -not (Test-Path $p.Account)) {
         Log 'This PC has no AddOns or WTF\Account folder yet. Log in to the game once first.'
         return $false
     }
-    if (-not (Test-Path $p.Share)) {
-        try { New-Item -ItemType Directory -Path $p.Share -Force -ErrorAction Stop | Out-Null }
-        catch { Log "Could not create the shared folder: $($p.Share)"; return $false }
+    Log 'Preparing the upload...'
+    if (-not (Checkout-Remote $p $remote.HasRemote)) { return $false }
+    $attr = Join-Path $p.Repo '.gitattributes'
+    if (-not (Test-Path $attr)) { Set-Content -Path $attr -Value '* -text' -Encoding ASCII }
+
+    Log 'Copying addons and settings into the local repo...'
+    if (-not (Run-Robo $p.AddOns $p.RepoAddOns ('/MIR /XF *.bak' + (Get-ExcludeSwitch)))) { return $false }
+    if (-not (Run-Robo $p.Account $p.RepoAccount '/MIR /XF *.bak')) { return $false }
+
+    $big = Get-ChildItem -LiteralPath $p.RepoFlavor -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Length -gt ($script:MaxFileMB * 1MB) } | Select-Object -First 5
+    if ($big) {
+        Log 'Nothing was uploaded. These files are over GitHub''s 100 MB limit:'
+        foreach ($f in $big) { Log ('  ' + $f.FullName.Substring($p.Repo.Length + 1) + '  (' + [math]::Round($f.Length / 1MB) + ' MB)') }
+        Log 'Add the addon''s folder name to ExcludeAddOns in %APPDATA%\WoWSync\config.json.'
+        return $false
     }
 
-    Log 'Zipping addons and settings...'
-    $tmpZip = Join-Path $script:TempDir "$($p.Flavor)-upload.zip"
-    if (-not (New-SyncZip $p.AddOns $p.Account $tmpZip)) { return $false }
-    $hash = Get-ZipHash $tmpZip
-    if (-not $hash) { return $false }
-    $mb = [math]::Round((Get-Item $tmpZip).Length / 1MB, 1)
-
-    Log "Uploading zip ($mb MB)..."
-    try { Move-Item -LiteralPath $tmpZip -Destination $p.Zip -Force -ErrorAction Stop }
-    catch { Log "Could not write the zip to the shared folder: $($_.Exception.Message)"; return $false }
-
     $stamp = '{0} {1}' -f $env:COMPUTERNAME, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-    Set-Content -Path $p.Stamp -Value @($stamp, ('Flavor ' + $p.Flavor), ('Zip ' + $hash)) -Encoding ASCII
+    Set-Content -Path $p.Stamp -Value @($stamp, ('Flavor ' + $p.Flavor)) -Encoding ASCII
+
+    Log 'Saving a new version...'
+    if (-not (Git-Ok 'Adding files' @('-C', $p.Repo, 'add', '-A', '-f'))) { return $false }
+    if (-not (Git-Ok 'Committing' @('-C', $p.Repo, 'commit', '-q', '-m', ($p.Flavor + ' ' + $stamp)))) { return $false }
+    Log 'Uploading to GitHub (the first upload can take a while)...'
+    if (-not (Git-Ok 'Uploading' @('-C', $p.Repo, 'push', '-u', 'origin', 'main'))) {
+        Log 'The new version was saved on this PC but not uploaded. Fix the problem, then press Upload only again.'
+        return $false
+    }
+
     $script:Cfg.LastSeen[$p.Flavor] = $stamp
     Save-Config
-    Remove-LegacyShareFiles $p
-    Log 'Upload complete. OneDrive will sync the zip in the background.'
+    Log 'Upload complete.'
     return $true
 }
 
@@ -412,17 +418,12 @@ $cmbFlavor.DropDownStyle = 'DropDown'
 $cmbFlavor.Text     = $script:Cfg.Flavor
 $grpSettings.Controls.Add($cmbFlavor)
 
-New-Label 'Shared folder' 94
-$txtShare = New-Object System.Windows.Forms.TextBox
-$txtShare.Location = New-Object System.Drawing.Point(110, 94)
-$txtShare.Size     = New-Object System.Drawing.Size(370, 23)
-$txtShare.Text     = $script:Cfg.Share
-$grpSettings.Controls.Add($txtShare)
-$btnShare = New-Object System.Windows.Forms.Button
-$btnShare.Text = 'Browse...'
-$btnShare.Location = New-Object System.Drawing.Point(488, 93)
-$btnShare.Size     = New-Object System.Drawing.Size(76, 25)
-$grpSettings.Controls.Add($btnShare)
+New-Label 'GitHub repo' 94
+$txtRepo = New-Object System.Windows.Forms.TextBox
+$txtRepo.Location = New-Object System.Drawing.Point(110, 94)
+$txtRepo.Size     = New-Object System.Drawing.Size(454, 23)
+$txtRepo.Text     = $script:Cfg.RepoUrl
+$grpSettings.Controls.Add($txtRepo)
 
 $lblShare = New-Object System.Windows.Forms.Label
 $lblShare.Location = New-Object System.Drawing.Point(14, 150)
@@ -481,14 +482,7 @@ $btnRoot.Add_Click({
 $txtRoot.Add_Leave({ Fill-Flavors; Refresh-Status })
 $cmbFlavor.Add_SelectedIndexChanged({ Refresh-Status })
 $cmbFlavor.Add_Leave({ Refresh-Status })
-
-$btnShare.Add_Click({
-    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Pick a folder both PCs can see (OneDrive, Dropbox, NAS, USB stick)'
-    if ($txtShare.Text -and (Test-Path $txtShare.Text)) { $dlg.SelectedPath = $txtShare.Text }
-    if ($dlg.ShowDialog() -eq 'OK') { $txtShare.Text = $dlg.SelectedPath; Refresh-Status }
-})
-$txtShare.Add_Leave({ Refresh-Status })
+$txtRepo.Add_Leave({ Refresh-Status })
 
 $btnPlay.Add_Click({
     $p = Get-Paths
@@ -498,14 +492,17 @@ $btnPlay.Add_Click({
         return
     }
     Set-Busy $true
+    Clear-GitLog
     $ok = $true
-    $stamp = Get-ShareStamp $p
-    if (-not $stamp) {
-        Log 'No shared copy yet. This PC''s setup will be uploaded when you exit the game.'
-    } elseif ($stamp -eq (Get-LastSeen $p.Flavor)) {
+    $remote = Fetch-Remote $p
+    if (-not $remote.Ok) {
+        $ok = $false
+    } elseif (-not $remote.Stamp) {
+        Log 'Nothing uploaded yet. This PC''s setup will be uploaded when you exit the game.'
+    } elseif ($remote.Stamp -eq (Get-LastSeen $p.Flavor)) {
         Log 'This PC is already up to date.'
     } else {
-        $ok = Do-Pull $p
+        $ok = Do-Pull $p $remote
     }
     if ($ok) {
         $script:Paths = $p
@@ -526,11 +523,13 @@ $btnPull.Add_Click({
         return
     }
     $answer = [System.Windows.Forms.MessageBox]::Show(
-        "Replace this PC's addons and settings with the shared copy?`n`nAddons on this PC that are not in the shared copy will be removed. Your current settings are backed up first.",
+        "Replace this PC's addons and settings with the copy on GitHub?`n`nAddons on this PC that are not on GitHub will be removed (excluded addons are left alone). Your current settings are backed up first.",
         'WoW Sync', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
     Set-Busy $true
-    Do-Pull $p | Out-Null
+    Clear-GitLog
+    $remote = Fetch-Remote $p
+    if ($remote.Ok) { Do-Pull $p $remote | Out-Null }
     Set-Busy $false
     Refresh-Status
 })
@@ -542,15 +541,19 @@ $btnPush.Add_Click({
         [System.Windows.Forms.MessageBox]::Show('WoW is running. Exit the game completely first.', 'WoW Sync', 'OK', 'Warning') | Out-Null
         return
     }
-    $stamp = Get-ShareStamp $p
-    if ($stamp -and ($stamp -ne (Get-LastSeen $p.Flavor))) {
+    Set-Busy $true
+    Clear-GitLog
+    $remote = Fetch-Remote $p
+    Set-Busy $false
+    if (-not $remote.Ok) { Refresh-Status; return }
+    if ($remote.Stamp -and ($remote.Stamp -ne (Get-LastSeen $p.Flavor))) {
         $answer = [System.Windows.Forms.MessageBox]::Show(
-            "The shared copy ($stamp) is newer than what this PC last downloaded.`n`nUploading now will overwrite it. Continue?",
+            "The copy on GitHub ($($remote.Stamp)) is newer than what this PC last downloaded.`n`nUploading now will replace it. Continue?",
             'WoW Sync', 'YesNo', 'Warning')
         if ($answer -ne 'Yes') { return }
     }
     Set-Busy $true
-    Do-Push $p | Out-Null
+    Do-Push $p $remote | Out-Null
     Set-Busy $false
     Refresh-Status
 })
@@ -588,7 +591,11 @@ $timer.Add_Tick({
             $script:State = 'Idle'
             Log 'WoW closed.'
             Set-Busy $true
-            if (-not (Do-Push $script:Paths)) { Log 'Upload did not complete. Fix the problem, then use Upload only.' }
+            Clear-GitLog
+            $remote = Fetch-Remote $script:Paths
+            $pushed = $false
+            if ($remote.Ok) { $pushed = Do-Push $script:Paths $remote }
+            if (-not $pushed) { Log 'Upload did not complete. Fix the problem, then use Upload only.' }
             Set-Busy $false
             Refresh-Status
         }
@@ -598,7 +605,7 @@ $timer.Add_Tick({
 $form.Add_FormClosing({
     param($sender, $e)
     if ($script:Busy) {
-        [System.Windows.Forms.MessageBox]::Show('A copy is in progress. Wait for it to finish.', 'WoW Sync', 'OK', 'Information') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show('A sync is in progress. Wait for it to finish.', 'WoW Sync', 'OK', 'Information') | Out-Null
         $e.Cancel = $true
         return
     }
@@ -615,6 +622,9 @@ $form.Add_Shown({
     Fill-Flavors
     Refresh-Status
     Set-Busy $false
+    if (-not $script:Git) { Log 'Git for Windows was not found. Install it from https://git-scm.com, then reopen WoW Sync.' }
+    $skip = @($script:Cfg.ExcludeAddOns)
+    if ($skip.Count -gt 0) { Log ('Addons left out of the sync: ' + ($skip -join ', ')) }
     Log 'First time: press Upload only on the PC whose setup you want to keep.'
     Log 'After that: press Sync & Play on whichever PC you are using.'
     $timer.Start()
